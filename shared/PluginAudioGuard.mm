@@ -8,6 +8,7 @@
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
 
+#include <atomic>
 #include <deque>
 #include <string>
 
@@ -21,17 +22,22 @@
 #endif
 
 // ЧТО ЛЕЧИТСЯ. Возвращаясь на экран, приложение Solar2D поднимает аудиосессию и отдаёт
-// OpenAL его контекст; OpenAL при этом запускает вывод (AudioOutputUnitStart). Если iOS
-// в этот миг отказала (в журнале «AUIOClient_StartIO failed (2003329396)», чаще всего при
-// автоблокировке: система за доли секунды забирает фокус, возвращает и забирает снова),
-// OpenAL остаётся без подключённого контекста навсегда: ни останавливать, ни запускать
-// вывод он больше не пробует. Звука нет до перезапуска приложения.
+// OpenAL его контекст; OpenAL при этом запускает вывод (AudioOutputUnitStart). Когда экран
+// гаснет, iOS на 40–115 мс ложно возвращает приложению фокус, а сама уже переводит его в фон.
+// Фоновому приложению запускать звук нельзя: в журнале «AUIOClient_StartIO failed (2003329396)»,
+// у audiomxd — «insufficient privileges to take control». После отказа OpenAL остаётся без
+// подключённого контекста навсегда: ни останавливать, ни запускать вывод он больше не пробует.
+// Звука нет до перезапуска приложения.
 //
 // КАК. Движок поднимает сессию методом setAudioSessionActive: и, если тот ответил «нет»,
 // OpenAL не трогает — остаётся в состоянии прерывания, из которого можно выйти позже. Этот
-// метод здесь подменён: после подъёма сессии запускается проба — свой беззвучный вывод.
-// Проба не запустилась — отвечаем «нет» и повторяем, пока приложение на экране; OpenAL
-// получает контекст только тогда, когда вывод заведомо запускается.
+// метод здесь подменён: на возврате он всегда отвечает «нет», а дальше плагин действует сам:
+//   1. ждёт, пока приложение пробудет на экране kSettleSeconds, — ложный возврат сюда не доходит;
+//   2. поднимает сессию и запускает пробу — свой беззвучный вывод;
+//   3. ещё через kCheckSeconds, если приложение на экране и проба звучит, выводит движок из
+//      прерывания. Не вышло — сессия гасится, и всё повторяется, пока приложение на экране.
+// Ждать после пробы нужно: AudioOutputUnitStart умеет висеть полсекунды, если приложение за это
+// время ушло в фон, и возвращает успех. Об уходе главный поток узнаёт только на следующем круге.
 
 // Методы движка (platform/iphone/Rtt_IPhoneAudioSessionManagerImplementation.mm)
 @interface NSObject (AudioGuardEngine)
@@ -43,9 +49,12 @@
 
 namespace {
 
-const char kVersion[] = "1.0.0";
+const char kVersion[] = "1.1.0";
 const OSStatus kSessionRefused = '!ses';        // сессия не поднялась: до пробы не дошло
-const double kProbeHoldSeconds = 1.0;           // сколько проба держит вывод после успеха
+const OSStatus kNotPlaying = 'mute';             // вывод запустился, но данных не просит
+const double kSettleSeconds = 0.3;              // столько приложение должно пробыть на экране
+const double kCheckSeconds = 0.1;               // от запуска пробы до её проверки
+const int kMaxChecks = 20;                      // столько проверок ждём, пока проба зазвучит
 
 typedef bool (*SetActiveImp)(id, SEL, BOOL);
 
@@ -56,11 +65,19 @@ struct Event {
 	std::string error;
 };
 
+enum Phase {
+	kIdle,          // плагин не вмешивается: звук идёт или приложение не на экране
+	kWaiting,       // движок в прерывании, ждём срока до пробы
+	kChecking,      // сессия поднята, проба запущена, движок ещё в прерывании
+};
+
 SetActiveImp g_Original = NULL;                 // прежний метод движка; NULL — не подменён
 bool g_Enabled = false;
 bool g_SeenActive = false;                      // движок уже поднимал сессию хотя бы раз
+Phase g_Phase = kIdle;
+unsigned g_Token = 0;                           // отменяет отложенные шаги: каждый помнит свой
+bool g_HandingOver = false;                     // движок выходит из прерывания по нашей команде
 bool g_Blocked = false;
-bool g_RetryScheduled = false;
 int g_Attempts = 0;                             // отказов подряд
 int g_Failures = 0;                             // отказов всего
 int g_Restored = 0;                             // восстановлений всего
@@ -68,7 +85,7 @@ CFTimeInterval g_BlockedAt = 0;
 OSStatus g_LastError = noErr;
 int g_TestFail = 0;                             // столько следующих проб считать неудачными
 AudioUnit g_Probe = NULL;
-unsigned g_ProbeToken = 0;
+std::atomic<unsigned> g_Rendered( 0 );          // сколько раз проба отдала звук (из звукового потока)
 std::deque<Event> g_Events;
 CoronaLuaRef g_Listener = NULL;
 
@@ -91,12 +108,12 @@ OSStatus RenderSilence(void*, AudioUnitRenderActionFlags* flags, const AudioTime
 	for (UInt32 i = 0; i < data->mNumberBuffers; ++i) {
 		memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
 	}
+	++g_Rendered;
 	*flags |= kAudioUnitRenderAction_OutputIsSilence;
 	return noErr;
 }
 
 void StopProbe() {
-	++g_ProbeToken;
 	if (g_Probe != NULL) {
 		AudioOutputUnitStop(g_Probe);
 		AudioUnitUninitialize(g_Probe);
@@ -126,11 +143,6 @@ OSStatus StartProbe() {
 		StopProbe();
 		return error;
 	}
-	// Вывод держим, пока не запустится OpenAL: рядом с уже идущим выводом отказа не будет.
-	// Останавливаем сами — или раньше, если движок гасит сессию (см. подмену).
-	unsigned token = g_ProbeToken;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(kProbeHoldSeconds * NSEC_PER_SEC)),
-	               dispatch_get_main_queue(), ^{ if (token == g_ProbeToken) StopProbe(); });
 	return noErr;
 }
 
@@ -138,54 +150,30 @@ OSStatus StartProbe() {
 
 id EngineManager() { return [objc_getClass("Rtt_IPhoneAudioSessionManagerImplementation") sharedManager]; }
 
-void ScheduleRetry() {
-	if (g_RetryScheduled) {
-		return;
-	}
-	g_RetryScheduled = true;
-	// Чаще в начале (отказ при блокировке длится доли секунды), реже — если звук занят надолго
-	double delay = g_Attempts <= 4 ? 0.25 : g_Attempts <= 10 ? 1.0 : 5.0;
-	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-		g_RetryScheduled = false;
-		// Приложение не на экране — не пробуем: при возврате движок сам поднимет сессию
-		if (g_Enabled && g_Blocked && UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
-			[EngineManager() restoreAudioSystemFromMoviePlayback];
-		}
+void BeginCheck();
+
+// Отложенный шаг; отменяется сменой g_Token
+void After(double seconds, void (^step)(void)) {
+	unsigned token = ++g_Token;
+	dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+		if (token == g_Token) step();
 	});
 }
 
-bool SetAudioSessionActive(id self, SEL cmd, BOOL active) {
-	if (!active) {
-		StopProbe();   // с идущим выводом сессия не гасится
-		return g_Original(self, cmd, active);
-	}
-	// Первый подъём — запуск звука в движке: ответа он не проверяет, вернуться в прерывание
-	// ему ещё не из чего. Сессия уже поднята — OpenAL работает, проверять нечего.
-	if (!g_Enabled || !g_SeenActive || [self audioSessionActive]) {
-		g_SeenActive = true;
-		return g_Original(self, cmd, active);
-	}
+bool OnScreen() { return UIApplication.sharedApplication.applicationState == UIApplicationStateActive; }
 
-	OSStatus error = g_Original(self, cmd, YES) ? StartProbe() : kSessionRefused;
-	if (error == noErr) {
-		if (g_Blocked) {
-			g_Blocked = false;
-			++g_Restored;
-			g_Events.push_back(Event{ "restored", g_Attempts, (CACurrentMediaTime() - g_BlockedAt) * 1000, "" });
-			// Сессию поднимают и мимо OpenAL: после звонка движок, получив отказ, зовёт этот метод
-			// ещё раз сам по себе. Тогда он остался бы в прерывании — выводим его, пока проба
-			// держит вывод. Если он уже вышел, вызов ничего не делает.
-			dispatch_async(dispatch_get_main_queue(), ^{
-				if (g_Enabled && !g_Blocked) [EngineManager() restoreAudioSystemFromMoviePlayback];
-			});
-		}
-		g_Attempts = 0;
-		return true;
+// Прекращает возврат звука. Движок остаётся в прерывании и попросит снова при следующем возврате.
+void Cancel() {
+	++g_Token;
+	StopProbe();
+	if (g_Phase == kChecking) {
+		g_Original(EngineManager(), @selector(setAudioSessionActive:), NO);
 	}
+	g_Phase = kIdle;
+}
 
-	// Гасим сессию сразу: движок, оставшись в прерывании, должен считать её опущенной —
-	// иначе следующий подъём прошёл бы мимо пробы.
-	g_Original(self, cmd, NO);
+void Failed(OSStatus error) {
+	Cancel();
 	++g_Attempts;
 	++g_Failures;
 	g_LastError = error;
@@ -194,7 +182,70 @@ bool SetAudioSessionActive(id self, SEL cmd, BOOL active) {
 		g_BlockedAt = CACurrentMediaTime();
 		g_Events.push_back(Event{ "blocked", g_Attempts, 0, ErrorText(error) });
 	}
-	ScheduleRetry();
+	// Чаще в начале, реже — если звук занят надолго
+	g_Phase = kWaiting;
+	After(g_Attempts <= 4 ? 0.25 : g_Attempts <= 10 ? 1.0 : 5.0, ^{ BeginCheck(); });
+}
+
+void HandOver() {
+	StopProbe();
+	g_Phase = kIdle;
+	// Движок спросит сессию ещё раз — она поднята, подмена ответит «да»
+	g_HandingOver = true;
+	[EngineManager() restoreAudioSystemFromMoviePlayback];
+	g_HandingOver = false;
+	if (g_Blocked) {
+		g_Blocked = false;
+		++g_Restored;
+		g_Events.push_back(Event{ "restored", g_Attempts, (CACurrentMediaTime() - g_BlockedAt) * 1000, "" });
+	}
+	g_Attempts = 0;
+}
+
+void FinishCheck(unsigned rendered, int checks) {
+	if (!OnScreen()) {
+		Cancel();
+	} else if (g_Rendered != rendered) {
+		HandOver();
+	} else if (checks >= kMaxChecks) {
+		Failed(kNotPlaying);
+	} else {
+		After(kCheckSeconds, ^{ FinishCheck(rendered, checks + 1); });
+	}
+}
+
+void BeginCheck() {
+	if (!OnScreen()) {
+		Cancel();
+		return;
+	}
+	g_Phase = kChecking;
+	OSStatus error = g_Original(EngineManager(), @selector(setAudioSessionActive:), YES) ? StartProbe() : kSessionRefused;
+	if (error != noErr) {
+		Failed(error);
+		return;
+	}
+	// Считаем только то, что проба отдаст к проверке: запуск мог провисеть до самого ухода в фон
+	unsigned rendered = g_Rendered;
+	After(kCheckSeconds, ^{ FinishCheck(rendered, 1); });
+}
+
+bool SetAudioSessionActive(id self, SEL cmd, BOOL active) {
+	// Пока звук возвращает плагин, движок гасит сессию только в ответ на наше «нет»
+	if (!active && g_Phase != kIdle) {
+		return true;
+	}
+	// Первый подъём — запуск звука в движке: ответа он не проверяет, вернуться в прерывание
+	// ему ещё не из чего. Сессия уже поднята — OpenAL работает, проверять нечего.
+	if (!active || !g_Enabled || !g_SeenActive || g_HandingOver ||
+	    (g_Phase == kIdle && [self audioSessionActive])) {
+		g_SeenActive = g_SeenActive || active;
+		return g_Original(self, cmd, active);
+	}
+	if (g_Phase == kIdle) {
+		g_Phase = kWaiting;
+		After(kSettleSeconds, ^{ BeginCheck(); });
+	}
 	return false;
 }
 
@@ -212,6 +263,9 @@ const char* Install() {
 	}
 	g_SeenActive = [EngineManager() audioSessionActive];
 	g_Original = (SetActiveImp)method_setImplementation(method, (IMP)SetAudioSessionActive);
+	// Движок, оставшись в прерывании, об уходе с экрана сессию не гасит — это делаем мы
+	[NSNotificationCenter.defaultCenter addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:nil
+	                                            usingBlock:^(NSNotification*) { if (g_Phase != kIdle) Cancel(); }];
 	return NULL;
 }
 
@@ -220,7 +274,7 @@ void Disable(lua_State* L) {
 	g_Blocked = false;
 	g_Attempts = 0;
 	g_Events.clear();
-	StopProbe();
+	if (g_Phase != kIdle) Cancel();
 	if (g_Listener != NULL && L != NULL) {
 		CoronaLuaDeleteRef(L, g_Listener);
 	}

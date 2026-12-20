@@ -1,8 +1,9 @@
 -- ----------------------------------------------------------------------------
 --
 -- main.lua — тестовый проект plugin.audioguard.
--- Дважды в секунду играет короткий звук и проверяет, доиграл ли он: у замолчавшего
--- OpenAL звук не доигрывает никогда. Строки пишет в консоль и в test_report.txt
+-- Дважды в секунду играет короткий звук и пишет, доиграл ли хоть один за последнюю
+-- секунду: у замолчавшего OpenAL звук не доигрывает никогда, а на загруженном Mac
+-- симулятор доигрывает его с опозданием. Строки пишет в консоль и в test_report.txt
 -- (DocumentsDirectory); их разбирает tools/zapusk_ios.py, он же устраивает отказы.
 -- Переменная окружения AUDIOGUARD_OFF=1 — без защиты (обратная проверка).
 --
@@ -40,15 +41,33 @@ if proby > 0 then plagin._testFail( proby ) end
 
 local signal = audio.loadSound( "signal.wav" )
 local nomer = 0
+local doigral_v = -math.huge
 timer.performWithDelay( 500, function()
 	nomer = nomer + 1
-	local doigral = false
-	local kanal = audio.play( signal, { onComplete = function( e ) doigral = e.completed end } )
-	timer.performWithDelay( 400, function()
-		local s = plagin.state()
-		say( string.format( "%d звук=%d канал=%s blocked=%s failures=%d restored=%d", nomer, doigral and 1 or 0,
-			tostring( kanal ), tostring( s.blocked ), s.failures, s.restored ) )
-		if not doigral and kanal and kanal > 0 then audio.stop( kanal ) end
-	end )
+	local zakonchen = false
+	local kanal = audio.play( signal, { onComplete = function( e )
+		zakonchen = true
+		if e.completed then doigral_v = system.getTimer() end
+	end } )
+	if kanal and kanal > 0 then
+		timer.performWithDelay( 2000, function() if not zakonchen then audio.stop( kanal ) end end )
+	end
+	local s = plagin.state()
+	say( string.format( "%d звук=%d канал=%s blocked=%s failures=%d restored=%d", nomer,
+		system.getTimer() - doigral_v < 1000 and 1 or 0, tostring( kanal ), tostring( s.blocked ), s.failures, s.restored ) )
 end, 0 )
-Runtime:addEventListener( "system", function( e ) say( "система " .. e.type ) end )
+-- Сразу после возврата на экран звука ещё нет: загрузка и проигрывание обязаны вернуть
+-- управление без ошибки Lua, а загруженный в это время звук — доиграть, когда звук вернётся.
+Runtime:addEventListener( "system", function( e )
+	say( "система " .. e.type )
+	if e.type ~= "applicationResume" then return end
+	local ok, zvuk = pcall( audio.loadSound, "signal.wav" )
+	local ok2, kanal = pcall( audio.play, ok and zvuk or nil )
+	say( string.format( "сразу: загрузка %s %s, проигрывание %s %s", tostring( ok ), type( zvuk ), tostring( ok2 ), tostring( kanal ) ) )
+	timer.performWithDelay( 800, function()
+		local ok3, kanal3 = pcall( audio.play, zvuk, { onComplete = function( ev )
+			say( "загруженный сразу доиграл: " .. tostring( ev.completed ) )
+		end } )
+		say( string.format( "позже: проигрывание %s %s", tostring( ok3 ), tostring( kanal3 ) ) )
+	end )
+end )
