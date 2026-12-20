@@ -1,0 +1,35 @@
+{
+  "imya": "audioguard",
+  "izdatel": "ovh.azi",
+  "repo": "4345/Solar2D-AudioGuard-Plugin",
+  "vetka": "main",
+  "markery": [
+    "audio session manager of this Solar2D build"
+  ],
+  "istochniki": {
+    "iphone": [
+      [
+        "libplugin_audioguard.a",
+        "ios/BuiltPlugin/iphone/libplugin_audioguard.a",
+        "644"
+      ],
+      [
+        "metadata.lua",
+        "ios/BuiltPlugin/iphone/metadata.lua",
+        "644"
+      ]
+    ],
+    "iphone-sim": [
+      [
+        "libplugin_audioguard.a",
+        "ios/BuiltPlugin/iphone-sim/libplugin_audioguard.a",
+        "644"
+      ],
+      [
+        "metadata.lua",
+        "ios/BuiltPlugin/iphone-sim/metadata.lua",
+        "644"
+      ]
+    ]
+  }
+}

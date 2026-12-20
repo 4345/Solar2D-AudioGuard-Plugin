@@ -1,0 +1,13 @@
+# Apple: промежуточные сборки Xcode и готовые библиотеки
+ios/build/
+ios/BuiltPlugin/
+xcuserdata/
+*.xcuserstate
+.DS_Store
+
+# Python
+__pycache__/
+
+# Рабочие записки сборки на Mac: в них данные устройства и аккаунта разработчика
+OTCHET_MAC.md
+ZADANIE_DLYA_MAC.md
