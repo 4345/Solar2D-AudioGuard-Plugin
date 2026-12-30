@@ -16,6 +16,7 @@
 
 #include <CoronaAssert.h>
 #include <CoronaLibrary.h>
+#import <CoronaRuntime.h>
 
 #if !__has_feature(objc_arc)
 #error "PluginAudioGuard.mm собирается с -fobjc-arc"
@@ -45,11 +46,12 @@
 - (bool)setAudioSessionActive:(BOOL)active;
 - (BOOL)audioSessionActive;
 - (void)restoreAudioSystemFromMoviePlayback;   // выход из прерывания, если движок в нём
+- (BOOL)isUpright;                             // CoronaView: приложение сейчас вертикально
 @end
 
 namespace {
 
-const char kVersion[] = "1.1.0";
+const char kVersion[] = "1.2.0";
 const OSStatus kSessionRefused = '!ses';        // сессия не поднялась: до пробы не дошло
 const OSStatus kNotPlaying = 'mute';             // вывод запустился, но данных не просит
 const double kSettleSeconds = 0.3;              // столько приложение должно пробыть на экране
@@ -395,7 +397,88 @@ void EnsureState(lua_State* L) {
 	lua_rawset(L, LUA_REGISTRYINDEX);
 }
 
+// --- Два дефекта запуска в движке 2026.3740 ---
+//
+// Исправляются до main.lua, поэтому подмена стоит в +load: вызывать из Lua ничего не нужно.
+//
+// 1. iPad с iPadOS 27, приложение собрано с SDK 27 и держит одно положение экрана (только
+//    горизонтальное или только вертикальное), а планшет при запуске повёрнут иначе. Окно система
+//    уже повернула как надо, а сцена ещё называет положение планшета. Движок верит ей, меняет
+//    ширину с высотой местами, и картинка остаётся сплющенной, а касания — мимо
+//    (github.com/coronalabs/corona/issues/982). Если форма окна совпала с единственным положением
+//    приложения, сцену не спрашиваем. Не совпала — ответ прежний: бывает, что при запуске не
+//    повёрнуто ещё и окно, и тогда сцена права. Только при UIRequiresFullScreen: без него окно
+//    бывает любой формы, движок считает размеры верно, а подмена их испортила бы.
+// 2. Ссылка, открытая при запущенном приложении, не доходит до Lua. Движок зовёт
+//    application:openURL:options:, если делегат его знает, а событие applicationOpen шлёт только
+//    из старого варианта метода. CoronaAppDelegate знает новый всегда — старый не зовётся никогда.
+//    Как и в старом, ссылка, которую обработал делегат проекта (ответ YES), в Lua не идёт.
+
+typedef BOOL (*IsUprightImp)(id, SEL);
+typedef BOOL (*OpenUrlImp)(id, SEL, UIApplication*, NSURL*, NSDictionary*);
+
+IsUprightImp g_IsUpright = NULL;
+OpenUrlImp g_OpenUrl = NULL;
+BOOL g_OnlyUpright = NO;                        // единственное положение приложения — вертикальное
+
+BOOL IsUpright(id self, SEL cmd) {
+	CGSize size = ((UIView*)self).bounds.size;
+	return size.width != size.height && (size.height > size.width) == g_OnlyUpright ? g_OnlyUpright : g_IsUpright(self, cmd);
+}
+
+BOOL OpenUrl(id self, SEL cmd, UIApplication* app, NSURL* url, NSDictionary* options) {
+	BOOL result = g_OpenUrl(self, cmd, app, url, options);
+	id<CoronaRuntime> runtime = (id<CoronaRuntime>)app.delegate;
+	lua_State* L = [(id)runtime respondsToSelector:@selector(L)] ? runtime.L : NULL;
+	if (!result && L != NULL && url != nil) {
+		CoronaLuaNewEvent(L, "system");
+		lua_pushstring(L, "applicationOpen");
+		lua_setfield(L, -2, "type");
+		lua_pushstring(L, url.absoluteString.UTF8String);
+		lua_setfield(L, -2, "url");
+		lua_newtable(L);
+		lua_setfield(L, -2, "commandLineArgs");
+		CoronaLuaDispatchRuntimeEvent(L, 0);
+	}
+	return result;
+}
+
+// Положения из Info.plist: все горизонтальные или все вертикальные. Ключ — тот, по которому
+// ограничивает поворот сам движок; для iPad система сама подставит вариант с «~ipad».
+bool SingleOrientation(BOOL* upright) {
+	NSArray* list = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CoronaViewSupportedInterfaceOrientations"];
+	if (![list isKindOfClass:NSArray.class] || list.count == 0) {
+		return false;
+	}
+	NSUInteger landscape = 0;
+	for (id value in list) {
+		landscape += [value isKindOfClass:NSString.class] && [value hasPrefix:@"UIInterfaceOrientationLandscape"];
+	}
+	*upright = landscape == 0;
+	return landscape == 0 || landscape == list.count;
+}
+
+void InstallEngineFixes() {
+	Method upright = class_getInstanceMethod(objc_getClass("CoronaView"), @selector(isUpright));
+	if (upright != NULL && UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad &&
+	    [[NSBundle.mainBundle objectForInfoDictionaryKey:@"UIRequiresFullScreen"] boolValue] &&
+	    SingleOrientation(&g_OnlyUpright)) {
+		g_IsUpright = (IsUprightImp)method_setImplementation(upright, (IMP)IsUpright);
+	}
+	Method open = class_getInstanceMethod(objc_getClass("CoronaAppDelegate"), @selector(application:openURL:options:));
+	if (open != NULL) {
+		g_OpenUrl = (OpenUrlImp)method_setImplementation(open, (IMP)OpenUrl);
+	}
+}
+
 } // namespace
+
+@interface AudioGuardEngineFixes : NSObject
+@end
+
+@implementation AudioGuardEngineFixes
++ (void)load { InstallEngineFixes(); }
+@end
 
 // --- Регистрация плагина ---
 

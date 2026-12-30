@@ -17,6 +17,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -201,12 +202,15 @@ def scenariy(udid, t, zashchita, vid_blokirovki):
 def main():
     sdk = xcrun("--sdk", "iphonesimulator", "--show-sdk-path").stdout.strip()
     if "--bez-sborki" not in sys.argv:
+        # Поверх прежней сборки Xcode пишет Info.plist последним — без ключей из build.settings
+        for staroe in ("Debug-iphonesimulator/App.app", "App.build"):
+            shutil.rmtree(KOREN / "ios/build" / staroe, ignore_errors=True)
         r = xcrun("xcodebuild", "-project", str(KOREN / "ios/App.xcodeproj"), "-target", "App", "-configuration", "Debug",
                   "-sdk", "iphonesimulator", "ARCHS=arm64", "PRODUCT_BUNDLE_IDENTIFIER=" + PAKET)
         if r.returncode:
             sys.exit("\n".join(x for x in r.stdout.splitlines() if "error" in x)[-3000:] or r.stdout[-3000:])
-    # iOS 27 закрывает приложение без UIScene, а тестовое — из шаблона, сцен у него нет. Уже включённые
-    # симуляторы не берём: ими может пользоваться кто-то другой.
+    # Сценарии повторяют журнал телефона с iOS 26. Уже включённые симуляторы не берём: ими может
+    # пользоваться кто-то другой.
     spisok = [u for sistema, s in json.loads(xcrun("simctl", "list", "devices", "available", "-j").stdout)["devices"].items()
               for u in s if int(re.search(r"iOS-(\d+)|$", sistema)[1] or 99) < 27
               and u["name"].startswith("iPhone") and u["state"] == "Shutdown"]

@@ -27,6 +27,12 @@ local function say( text )
 end
 
 say( "версия " .. plagin.version() )
+local function ekran()
+	say( string.format( "экран %dx%d", display.actualContentWidth, display.actualContentHeight ) )
+end
+ekran()
+timer.performWithDelay( 2500, ekran ) -- вёрстка после запуска могла пересчитать размеры ещё раз
+Runtime:addEventListener( "resize", ekran )
 local ok, oshibka = pcall( plagin.start, 5 )
 say( "неверный слушатель: " .. ( ok and "ПРИНЯТ" or "отвергнут" ) )
 if bez_zashchity then
@@ -59,7 +65,7 @@ end, 0 )
 -- Сразу после возврата на экран звука ещё нет: загрузка и проигрывание обязаны вернуть
 -- управление без ошибки Lua, а загруженный в это время звук — доиграть, когда звук вернётся.
 Runtime:addEventListener( "system", function( e )
-	say( "система " .. e.type )
+	say( "система " .. e.type .. ( e.url and " " .. e.url .. " " .. type( e.commandLineArgs ) or "" ) )
 	if e.type ~= "applicationResume" then return end
 	local ok, zvuk = pcall( audio.loadSound, "signal.wav" )
 	local ok2, kanal = pcall( audio.play, ok and zvuk or nil )

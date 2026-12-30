@@ -9,8 +9,10 @@ settings =
 	{
 		-- Supported values for orientation:
 		-- portrait, portraitUpsideDown, landscapeLeft, landscapeRight
-		default = "portrait",
-		supported = { "portrait", },
+		-- Одно положение, горизонтальное: на iPad, стоящем вертикально, так виден дефект
+		-- движка, который проверяет tools/proverit_zapusk.py
+		default = "landscapeRight",
+		supported = { "landscapeRight", },
 	},
 
 	--
@@ -23,6 +25,21 @@ settings =
 		{
 			UIStatusBarHidden = false,
 			UILaunchStoryboardName = "LaunchScreen",
+			-- Без сцен iOS 27 приложение закрывает, а в ios/App-Info.plist (старый шаблон Native) их нет
+			UIApplicationSceneManifest =
+			{
+				UIApplicationSupportsMultipleScenes = false,
+				UISceneConfigurations =
+				{
+					UIWindowSceneSessionRoleApplication =
+					{
+						{
+							UISceneConfigurationName = "Default Configuration",
+							UISceneDelegateClassName = "CoronaSceneDelegate",
+						},
+					},
+				},
+			},
 		},
 	},
 
